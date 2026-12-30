@@ -1,0 +1,207 @@
+name: verify
+
+on:
+  push:
+    branches: [ci/verify-js-prefunded-ata]
+
+env:
+  JS_PACKAGES: "['clients-js']"
+  SBPF_PROGRAM_PACKAGES: "['pinocchio-program', 'program']"
+  RUST_PACKAGES: "['interface', 'pinocchio-interface', 'pinocchio-program', 'program']"
+  WASM_PACKAGES: "['interface', 'pinocchio-interface', 'pinocchio-program', 'program']"
+  REGRESSION_PACKAGES: "['pinocchio-program']"
+
+jobs:
+  set_env:
+    name: Set variables to be used in strategy definitions in reusable workflow
+    runs-on: ubuntu-latest
+    outputs:
+      JS_PACKAGES: ${{ steps.compute.outputs.JS_PACKAGES }}
+      SBPF_PROGRAM_PACKAGES: ${{ steps.compute.outputs.SBPF_PROGRAM_PACKAGES }}
+      RUST_PACKAGES: ${{ steps.compute.outputs.RUST_PACKAGES }}
+      WASM_PACKAGES: ${{ steps.compute.outputs.WASM_PACKAGES }}
+      REGRESSION_PACKAGES: ${{ steps.compute.outputs.REGRESSION_PACKAGES }}
+      RUST_TOOLCHAIN_NIGHTLY: ${{ steps.compute.outputs.RUST_TOOLCHAIN_NIGHTLY }}
+      SOLANA_CLI_VERSION: ${{ steps.compute.outputs.SOLANA_CLI_VERSION }}
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute variables
+        id: compute
+        shell: bash
+        run: |
+          echo "JS_PACKAGES=${{ env.JS_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "SBPF_PROGRAM_PACKAGES=${{ env.SBPF_PROGRAM_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "RUST_PACKAGES=${{ env.RUST_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "WASM_PACKAGES=${{ env.WASM_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "REGRESSION_PACKAGES=${{ env.REGRESSION_PACKAGES }}" >> $GITHUB_OUTPUT
+          echo "RUST_TOOLCHAIN_NIGHTLY=$(make rust-toolchain-nightly)" >> "$GITHUB_OUTPUT"
+          echo "SOLANA_CLI_VERSION=$(make solana-cli-version)" >> "$GITHUB_OUTPUT"
+
+  main:
+    needs: set_env
+    uses: solana-program/actions/.github/workflows/main.yml@main
+    with:
+      js-packages: ${{ needs.set_env.outputs.JS_PACKAGES }}
+      sbpf-program-packages: ${{ needs.set_env.outputs.SBPF_PROGRAM_PACKAGES }}
+      rust-packages: ${{ needs.set_env.outputs.RUST_PACKAGES }}
+      wasm-packages: ${{ needs.set_env.outputs.WASM_PACKAGES }}
+      regression-packages: ${{ needs.set_env.outputs.REGRESSION_PACKAGES }}
+      rustfmt-toolchain: ${{ needs.set_env.outputs.RUST_TOOLCHAIN_NIGHTLY }}
+      clippy-toolchain: ${{ needs.set_env.outputs.RUST_TOOLCHAIN_NIGHTLY }}
+      solana-cli-version: ${{ needs.set_env.outputs.SOLANA_CLI_VERSION }}
+
+  fault:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 77862b39df016f1fe59a3ef6f750b8b0346a3459
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Pack the repaired client
+        run: |
+          cd clients/js
+          pnpm install --frozen-lockfile
+          pnpm build
+          pnpm pack --pack-destination "$RUNNER_TEMP/pack"
+      - name: A stranger sends SOL to the token account address first
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe"
+          cat > "$RUNNER_TEMP/probe/probe.mjs" <<'JS'
+          import { systemProgram } from '@solana-program/system';
+          import * as t from '@solana-program/token';
+          import * as t22 from '@solana-program/token-2022';
+          import { createClient, generateKeyPairSigner, lamports } from '@solana/kit';
+          import { litesvm } from '@solana/kit-plugin-litesvm';
+          import { airdropSigner, generatedSigner } from '@solana/kit-plugin-signer';
+
+          const client = await createClient()
+              .use(generatedSigner())
+              .use(litesvm())
+              .use(airdropSigner(lamports(10_000_000_000n)))
+              .use(systemProgram())
+              .use(t.tokenProgram())
+              .use(t.associatedTokenProgram());
+          const [mint, mintAuthority, recipient, stranger] = await Promise.all(
+              [1, 2, 3, 4].map(() => generateKeyPairSigner()),
+          );
+          await client.airdrop(recipient.address, lamports(1_000_000_000n));
+          await client.airdrop(stranger.address, lamports(1_000_000_000n));
+          await client.token.instructions
+              .createMint({ newMint: mint, decimals: 2, mintAuthority: mintAuthority.address })
+              .sendTransaction();
+          await client.token.instructions
+              .mintToATA({ owner: client.payer.address, mint: mint.address, mintAuthority, amount: 100n, decimals: 2 })
+              .sendTransaction();
+          const [ata] = await t.findAssociatedTokenPda({
+              owner: recipient.address,
+              mint: mint.address,
+              tokenProgram: t.TOKEN_PROGRAM_ADDRESS,
+          });
+          const input = { mint: mint.address, destination: ata, recipient: recipient.address };
+          const check = async (label, config) => {
+              try {
+                  await t.assertValidTokenTransferDestination(client.rpc, input, config);
+                  console.log(`${label}: ACCEPTED`);
+              } catch (e) {
+                  console.log(`${label}: REFUSED reason=${e.details?.reason} message=${e.message}`);
+              }
+          };
+          const give = amount =>
+              client.system.instructions
+                  .transferSol({ source: stranger, destination: ata, amount })
+                  .sendTransaction();
+          await check('nothing sent, default');
+          try {
+              await give(890_879n);
+              console.log('890879 lamports to the empty address: accepted');
+          } catch (e) {
+              console.log('890879 lamports to the empty address: refused by the runtime');
+          }
+          await give(890_880n);
+          console.log('890880 lamports sent to the empty address');
+          await check('SOL at the address, default');
+          await check('SOL at the address, allowMissing=false', { allowMissingAssociatedTokenAccount: false });
+          await client.token.instructions
+              .transferToATA({
+                  mint: mint.address,
+                  destination: ata,
+                  recipient: recipient.address,
+                  authority: client.payer,
+                  amount: 5n,
+                  decimals: 2,
+              })
+              .sendTransaction();
+          const account = await t.fetchToken(client.rpc, ata);
+          console.log(`transferToATA to that address: OK, balance=${account.data.amount}`);
+          await check('after the transfer, default');
+
+          // The Token-2022 client, same situation.
+          const [ata22] = await t22.findAssociatedTokenPda({
+              owner: recipient.address,
+              mint: mint.address,
+              tokenProgram: t22.TOKEN_2022_PROGRAM_ADDRESS,
+          });
+          await client.system.instructions
+              .transferSol({ source: stranger, destination: ata22, amount: 890_880n })
+              .sendTransaction();
+          try {
+              await t22.assertValidTokenTransferDestination(client.rpc, { ...input, destination: ata22 });
+              console.log('token-2022 client: ACCEPTED');
+          } catch (e) {
+              console.log(`token-2022 client: REFUSED reason=${e.details?.reason}`);
+          }
+          JS
+          run() {
+            name=$1; spec=$2
+            dir="$RUNNER_TEMP/probe/$name"; mkdir -p "$dir"; cp "$RUNNER_TEMP/probe/probe.mjs" "$dir/"
+            cd "$dir"; npm init -y >/dev/null
+            npm install --no-audit --no-fund "$spec" @solana-program/token-2022 @solana-program/system@^0.16.0 @solana/kit@^8.6.0 @solana/kit-plugin-litesvm@^0.23.0 @solana/kit-plugin-signer@^0.23.0
+            npm ls @solana-program/token @solana-program/token-2022 @solana/kit || true
+            echo "######## $name"; node probe.mjs 2>&1 | sed "s/^/PROBE [$name] /"
+          }
+          run published @solana-program/token@0.19.0
+          run repaired "$(ls "$RUNNER_TEMP"/pack/*.tgz)"
+
+  red_green:
+    needs: set_env
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: a33cf713bb4372a7fdfd530deb43d72db6c5b939
+      - uses: solana-program/actions/setup-ubuntu@main
+        with:
+          default-toolchain: true
+          solana: ${{ needs.set_env.outputs.SOLANA_CLI_VERSION }}
+          pnpm: true
+      - name: Build the programs the tests load
+        run: |
+          make build-sbf-pinocchio-program
+          make build-sbf-program
+      - name: New test on the untouched base must fail
+        run: |
+          git checkout 77862b39df016f1fe59a3ef6f750b8b0346a3459 -- clients/js/test
+          git status --short
+          cd clients/js
+          pnpm install
+          pnpm build
+          set +e
+          pnpm test > red.txt 2>&1
+          code=$?
+          set -e
+          cat red.txt
+          test $code -ne 0
+          grep -a 'treats an associated token account address that only holds SOL as missing' red.txt
+          grep -a 'not-token-account' red.txt
+      - name: Same tests with the repair must pass
+        run: |
+          git checkout -f 77862b39df016f1fe59a3ef6f750b8b0346a3459
+          cd clients/js
+          pnpm build
+          pnpm test
